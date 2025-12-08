@@ -25,4 +25,6 @@ ensure-no_std/target
 **/corpus/**
 **/artifacts/**
 /.idea/
+.claude/
+CLAUDE.md
 
