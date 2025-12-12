@@ -146,6 +146,11 @@ mod tests_u32_test_field {
     }
 
     #[test]
+    fn is_zero_test() {
+
+    }
+
+    #[test]
     fn from_hex_for_b_is_11() {
         assert_eq!(U32TestField::from_hex("B").unwrap(), 11);
     }

@@ -20,7 +20,7 @@ pub fn hamming_weight<F: IsField>(word: &[FE<F>]) -> usize {
     word.iter().filter(|x| *x != &zero).count()
 }
 
-/// Hamming distance: |u - v|_0.
+/// Hamming distance: |u - v|₀.
 #[inline]
 pub fn hamming_distance<F: IsField>(u: &[FE<F>], v: &[FE<F>]) -> usize {
     debug_assert_eq!(u.len(), v.len(), "Hamming distance: length mismatch");
@@ -33,7 +33,7 @@ pub fn hamming_distance<F: IsField>(u: &[FE<F>], v: &[FE<F>]) -> usize {
         .count()
 }
 
-/// Relative Hamming distance: Δ(u, v) = |u - v|_0 / n.
+/// Relative Hamming distance: Δ(u, v) = |u - v|₀ / n ∈ [0, 1]
 #[inline]
 pub fn relative_hamming_distance<F: IsField>(u: &[FE<F>], v: &[FE<F>]) -> f64 {
     let n = u.len();
@@ -85,17 +85,18 @@ pub trait IsLinearCode<F: IsField> {
     /// Code dimension k (number of symbols in a message).
     fn dimension(&self) -> usize;
 
-    /// Code minimum Hamming distance l = min_{0 ≠ u ∈ C} |u|_0.
+    /// Code minimum Hamming distance l = min_{0 ≠ u ∈ C} a.k.a |u|₀ ≥ l
+    /// |u|₀ is the manning weight of u, for u ≠ 0 ∈ C
     fn minimal_distance(&self) -> usize;
 
-    /// Linear encoder: F^k → F^n.
+    /// Linear encoder: Fᵏ → Fⁿ.
     ///
     /// Implementations should assume `message.len() == k`. They can either:
     /// - assert / panic on mismatch, or
     /// - return a fixed-length Vec and let upper layers handle mismatches.
     fn encode(&self, message: &[FE<F>]) -> Vec<FE<F>>;
 
-    /// Decoder: F^n → F^k.
+    /// Decoder: Fⁿ → Fᵏ.
     ///
     /// In general this may be:
     /// - a bounded-distance decoder,
@@ -116,6 +117,13 @@ pub trait IsLinearCode<F: IsField> {
     #[inline]
     fn expansion_factor(&self) -> f64 {
         self.length() as f64 / self.dimension() as f64
+    }
+
+    /// Relative min weight of code C:
+    /// μ = μ(C) = l / n.
+    #[inline]
+    fn relative_min_weight(&self) -> f64 {
+        self.minimal_distance() as f64 / self.length() as f64
     }
 }
 

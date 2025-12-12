@@ -2,11 +2,11 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::fmt;
 
-use lambdaworks_math::field::traits::IsField;
+use lambdaworks_math::field::traits::{FieldWithCardinality, IsField};
+use lambdaworks_math::polynomial::Polynomial;
 
-use crate::reed_solomon::traits::{
-    hamming_distance, DecodeError, IsLinearCode, IsMDSCode, FE,
-};
+use crate::reed_solomon::traits::{hamming_distance, relative_hamming_distance, DecodeError, IsLinearCode, IsMDSCode, FE};
+use crate::utils::index_to_coords_dynamic;
 
 /// Reed–Solomon specific error type.
 ///
@@ -24,6 +24,28 @@ pub enum ReedSolomonError {
 
     /// Message length does not match k.
     MessageLengthMismatch { expected: usize, got: usize },
+
+    /// Not a list decodable code.
+    NotListDecodable,
+
+    /// The full codebook F^k is too large to enumerate.
+    CodebookTooLarge {
+        q: u64,
+        k: usize,
+        max_supported: u64,
+    },
+}
+
+/// Given a w ∈ Fⁿ and δ, returns a list of codewords whose relative distance is less than δ
+pub trait IsListDecodable<F>: IsLinearCode<F>
+where
+    F: IsField + FieldWithCardinality
+{
+    fn list_decoder(&self, w: &[FE<F>], delta: f64) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError> ;
+
+    fn codewords (&self) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError>;
+
+    fn check_codebook_size(&self, q: u64) -> Result<u64, ReedSolomonError>;
 }
 
 /// Reed–Solomon code over field F.
@@ -109,6 +131,153 @@ impl<F: IsField> ReedSolomonCode<F> {
     pub fn evaluation_points(&self) -> &[FE<F>] {
         &self.eval_points
     }
+
+    /// Erasure-only decoder for Reed–Solomon codes.
+    ///
+    /// This method accepts a received word where erasures are marked with `None`.
+    /// It can correct up to `n - k` erasures.
+    ///
+    /// # Algorithm
+    /// 1. Collect all non-erased (evaluation_point, value) pairs
+    /// 2. Check that at least k symbols are non-erased
+    /// 3. Interpolate polynomial P(x) through the non-erased points
+    /// 4. Extract the first k coefficients as the message
+    ///
+    /// # Returns
+    /// - `Ok(message)` if decoding succeeds
+    /// - `Err(DecodeError::InvalidWordLength)` if received length ≠ n
+    /// - `Err(DecodeError::TooManyErrors)` if more than n-k erasures
+    /// - `Err(DecodeError::DecodingFailure)` if interpolation fails
+    pub fn decode_with_erasures(
+        &self,
+        received: &[Option<FE<F>>],
+    ) -> Result<Vec<FE<F>>, DecodeError> {
+        // Validate received word length
+        if received.len() != self.n {
+            return Err(DecodeError::InvalidWordLength {
+                expected: self.n,
+                got: received.len(),
+            });
+        }
+
+        // Collect non-erased (evaluation_point, value) pairs
+        let mut non_erased_points = Vec::new();
+        let mut non_erased_values = Vec::new();
+
+        for (i, symbol_opt) in received.iter().enumerate() {
+            if let Some(symbol) = symbol_opt {
+                non_erased_points.push(self.eval_points[i].clone());
+                non_erased_values.push(symbol.clone());
+            }
+        }
+
+        // Check if we have enough symbols to decode
+        // Need at least k non-erased symbols to uniquely determine a degree k-1 polynomial
+        let num_non_erased = non_erased_points.len();
+        if num_non_erased < self.k {
+            return Err(DecodeError::TooManyErrors);
+        }
+
+        // Interpolate polynomial through non-erased points
+        let polynomial = Polynomial::interpolate(&non_erased_points, &non_erased_values)
+            .map_err(|_| DecodeError::DecodingFailure)?;
+
+        // Extract message from polynomial coefficients
+        let coeffs = polynomial.coefficients();
+
+        // Handle case where polynomial degree < k-1 (some leading coefficients are zero)
+        let mut message = Vec::with_capacity(self.k);
+        for i in 0..self.k {
+            if i < coeffs.len() {
+                message.push(coeffs[i].clone());
+            } else {
+                // Polynomial degree is less than k-1, pad with zeros
+                message.push(FE::<F>::zero());
+            }
+        }
+
+        Ok(message)
+    }
+}
+
+impl<F> IsListDecodable<F> for ReedSolomonCode<F>
+where
+    F: IsField + FieldWithCardinality
+{
+
+    /// Brutal force check on all codewords
+    fn list_decoder(&self, w: &[FE<F>], delta: f64) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError> {
+        // Validate received word length
+        if w.len() != self.n {
+            return Err(ReedSolomonError::InvalidParameters {
+                n: self.n,
+                k: self.k,
+            });
+        }
+
+        if delta < 0.0 || delta > 1.0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        let codewords = self.codewords()?;
+
+        let result: Vec<Vec<FE<F>>> = codewords
+            .into_iter()
+            .filter(|cw| {
+                let dist = relative_hamming_distance(cw, w);
+                dist <= delta
+            })
+            .collect();
+
+        Ok(result)
+    }
+
+    /// List all codewords
+    fn codewords (&self) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError> {
+        let q = F::cardinality();
+        let codebook_size = self.check_codebook_size(q)?;  // qᵏ
+
+        let mut result: Vec<Vec<FE<F>>> = Vec::new();
+        for idx in 0u64..codebook_size {
+            let msg = index_to_coords_dynamic(idx, q, self.k)
+                .iter()
+                .map(|x| FE::<F>::from(*x))
+                .collect::<Vec<FE<F>>>();
+
+            let cw = self.encode(&msg);
+            result.push(cw);
+        }
+
+        Ok(result)
+    }
+
+    /// Check and return the size of codebook: qᵏ
+    fn check_codebook_size(&self, q: u64) -> Result<u64, ReedSolomonError> {
+        // up to 1<<20 in codebook size
+        const MAX_CODEWORDS: u64 = 1 << 20;
+        let k = self.k;
+
+        let total = match q.checked_pow(k as u32) {
+            Some(val) => val,
+            None => {
+                return Err(ReedSolomonError::CodebookTooLarge {
+                    q,
+                    k: self.k,
+                    max_supported: MAX_CODEWORDS,
+                });
+            }
+        };
+
+        if total > MAX_CODEWORDS {
+            return Err(ReedSolomonError::CodebookTooLarge {
+                q,
+                k: self.k,
+                max_supported: MAX_CODEWORDS,
+            });
+        }
+
+        Ok(total)
+    }
 }
 
 /// Naive polynomial evaluation backend: Horner's method on each point.
@@ -117,10 +286,12 @@ impl<F: IsField> ReedSolomonCode<F> {
 /// introduce alternative backends (FFT/NTT, GPU kernels, batched matrix
 /// multiplication, etc.) behind the same signature:
 ///
-///     fn evaluate_polynomial_on_points<F: IsField>(
-///         coeffs: &[FE<F>],
-///         points: &[FE<F>],
-///     ) -> Vec<FE<F>>
+/// ```text
+/// fn evaluate_polynomial_on_points<F: IsField>(
+///     coeffs: &[FE<F>],
+///     points: &[FE<F>],
+/// ) -> Vec<FE<F>>
+/// ```
 ///
 /// Call sites inside `ReedSolomonCode` do not need to change when you
 /// swap the implementation.
@@ -167,10 +338,46 @@ impl<F: IsField> IsLinearCode<F> for ReedSolomonCode<F> {
         self.try_encode(message).expect("message length mismatch")
     }
 
-    fn decode(&self, _received: &[FE<F>]) -> Result<Vec<FE<F>>, DecodeError> {
-        // A full RS decoder (errors+erasures) is non-trivial and will be
-        // implemented later. For now, expose a clear "not implemented" error.
-        Err(DecodeError::NotImplemented)
+    fn decode(&self, received: &[FE<F>]) -> Result<Vec<FE<F>>, DecodeError> {
+        // Basic Reed–Solomon decoder for the coefficient-based encoding.
+        //
+        // This implementation assumes all n symbols are received correctly.
+        // For erasure decoding (where some positions are unknown), see the
+        // separate `decode_with_erasures` method which accepts Option types.
+
+        // Validate received word length
+        if received.len() != self.n {
+            return Err(DecodeError::InvalidWordLength {
+                expected: self.n,
+                got: received.len(),
+            });
+        }
+
+        // Interpolate the polynomial P(x) through the received points.
+        // For coefficient-based RS: message = [m₀, m₁, ..., m_{k-1}]
+        // encoded as P(x) = m₀ + m₁x + ... + m_{k-1}x^{k-1}
+        // and codeword = [P(α₀), P(α₁), ..., P(α_{n-1})].
+        //
+        // To decode: interpolate through (αᵢ, received[i]) for all i,
+        // then extract the first k coefficients.
+        let polynomial = Polynomial::interpolate(&self.eval_points, received)
+            .map_err(|_| DecodeError::DecodingFailure)?;
+
+        // Extract message from polynomial coefficients
+        let coeffs = polynomial.coefficients();
+
+        // Handle case where polynomial degree < k-1 (some leading coefficients are zero)
+        let mut message = Vec::with_capacity(self.k);
+        for i in 0..self.k {
+            if i < coeffs.len() {
+                message.push(coeffs[i].clone());
+            } else {
+                // Polynomial degree is less than k-1, pad with zeros
+                message.push(FE::<F>::zero());
+            }
+        }
+
+        Ok(message)
     }
 }
 
@@ -233,17 +440,19 @@ where
 #[cfg(test)]
 mod tests {
     use std::{println};
+    use itertools::iproduct;
     use super::*;
-    use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField};
+    use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField, F17, FE17};
+    use crate::reed_solomon::traits::relative_hamming_distance;
     use crate::utils::{index_to_coords};
 
-    // Finite field F_5 for the full enumeration example.
+    // Use original U64PrimeField<5> for actual calculations
     type F5 = U64PrimeField<5>;
     type FE5 = U64FieldElement<5>;
 
     /// Print all 25 codewords of the RS [4,2,3] code over F_5.
     #[test]
-    fn codeword_rs_4_2_3() {
+    fn codeword_rs_4_2_3_over_f5() -> Result<(), ReedSolomonError>{
         let n = 4;
         let k = 2;
         let l = n - k + 1;
@@ -254,24 +463,7 @@ mod tests {
 
         println!("Testing on RS code: {}", code);
 
-        // Enumerate all messages m = (a,b) in F_5^2
-        let mut codewords: Vec<Vec<FE5>> = Vec::new();
-
-        // step 1) encode all messages
-        let mut i = 0;
-        for a in 0u64..5 {
-            for b in 0u64..5 {
-                let message = [FE5::from(a), FE5::from(b)];
-                let cw = code.encode(&message);
-                // convert FE5 → u64 for clean printing
-                let cw_vals: Vec<u64> = cw.iter().map(|x| *x.value()).collect();
-
-                println!("{}: m = ({}, {}), c(m) = {:?}", i, a, b, cw_vals);
-                codewords.push(cw);
-
-                i += 1;
-            }
-        }
+        let codewords = code.codewords()?;
 
         // There should be exactly 25 codewords (one per message).
         assert_eq!(codewords.len(), 25);
@@ -285,7 +477,7 @@ mod tests {
                     "duplicate codeword at indices ({}, {})", i, j
                 );
 
-                // Check that codewords are MDS-bounded (hamming distance btw 2 codewords <= l =
+                // Check that RS codewords are MDS-bounded (hamming distance btw 2 codewords <= l =
                 // n-k+1)
                 let d = hamming_distance(&codewords[i], &codewords[j]);
                 println!("codewords {} and {}'s distance is: {}", i, j, d);
@@ -294,10 +486,42 @@ mod tests {
                 );
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_fact1_any_two_codewords_relative_distance_mu() -> Result<(), ReedSolomonError>{
+        let n = 4;
+        let k = 2;
+        let l = n - k + 1;
+
+        let domain: Vec<FE17> = (0u64..n).map(FE17::from).collect();
+        const FIELD_SIZE: u64 = 17;
+        let C: ReedSolomonCode<F17> = ReedSolomonCode::new(domain, k as usize);
+        let num_of_cw: usize = FIELD_SIZE.pow(k as u32) as usize;
+
+        let codewords = C.codewords()?;
+
+        assert_eq!(codewords.len(), num_of_cw);
+
+        // test Fact 1: any two codewords' relative distance is greater or equal to the minimal relative distance of the code C ( l/n)
+        let mu = C.relative_min_distance();
+        for (i, cw_i) in codewords.iter().enumerate() {
+            for (j, cw_j) in codewords.iter().enumerate().skip(i + 1) {
+                let re_dist_ij = relative_hamming_distance(cw_i, cw_j);
+                assert!(re_dist_ij >= mu,
+                        "codeword {}'s relative distance is not greater than or equal to the minimal relative distance of the code C (l/n) = {}",
+                        i, mu
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Full enumeration test over F_5^4 to verify the unique decoding
-    /// radius (Fact 3) for the [4,2,3] Reed–Solomon code.
+    /// distance (Fact 3) for the [4,2,3] Reed–Solomon code.
     ///
     /// Construction:
     ///   Message: m = (m0, m1) ∈ F_5^2
@@ -308,46 +532,37 @@ mod tests {
     /// Non-zero P(x) has at most one root in F_5, so any non-zero codeword
     /// has at most one zero coordinate → weight >= 3 → [4,2,3] MDS code.
     ///
-    /// Here l = 3, so the "unique decoding radius" is any integer r with
-    /// r < l/2 = 1.5 → r = 1.
+    /// The Unique Decoding Distance is defined as l/2 for l = |μ(C)|₀
     ///
-    /// This test checks that for every w ∈ F_5^4 there is at most one codeword
+    /// This test checks that for every w ∈ F₅⁴ there is at most one codeword
     /// u ∈ C such that HammingDistance(u, w) <= 1, which is exactly the
     /// statement of Fact 3 in the slide.
     #[test]
-    fn unique_decoding_radius_full_enum_f5() {
-        // Build RS over F_5 with n = 4, k = 2, eval_points = 0,1,2,3.
-        let eval_points: Vec<FE5> = (0u64..4u64).map(FE5::from).collect();
-        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, 2);
+    fn test_fact3_unique_decoding_radius_full_enum_f5() -> Result<(), ReedSolomonError> {
+        let p: u64 = 5; // prime base 𝔽ₚ = F₅
+
+        let n: u64 = 4; // 𝔽ₚ⁴
+        let k: u64 = 2;
+        let total_num_w: u64 = p.pow(n as u32); // total num of vectors in F₅⁴
+
+        // Build RS over 𝔽ₚ with n = 4, k = 2, eval_points = {0,1,2,3}.
+        let eval_points: Vec<FE5> = (0u64..n).map(FE5::from).collect();
+        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, k as usize);
 
         // Basic sanity checks.
-        assert_eq!(code.length(), 4);
-        assert_eq!(code.dimension(), 2);
-        assert_eq!(code.minimal_distance(), 3);
+        assert_eq!(code.length(), n as usize);
+        assert_eq!(code.dimension(), k as usize);
+        assert_eq!(code.minimal_distance(), (n - k + 1) as usize);
         assert!(code.is_mds(), "this RS code should be MDS");
 
         let l = code.minimal_distance();
-        let radius: usize = (l - 1) / 2; // floor((l-1)/2) = 1
+        let radius: usize = l / 2; // by def: unique decoding distance
         assert_eq!(radius, 1);
 
         // Enumerate all messages in F_5^2
-        let mut messages: Vec<Vec<FE5>> = Vec::new();
-        for a in 0u64..5 {
-            for b in 0u64..5 {
-                messages.push(vec![FE5::from(a), FE5::from(b)]);
-            }
-        }
-
-        // Encode to codewords
-        let codewords: Vec<Vec<FE5>> = messages
-            .iter()
-            .map(|m| code.encode(m))
-            .collect();
+        let codewords = code.codewords()?;
 
         // Enumerate all w in F_5^4
-        let q: u64 = 5; // prime base
-        const N: usize = 4; // dimension
-        let total_num_w: u64 = q.pow(N as u32); // total num of vectors in F_5^4
         for w_idx in 0..total_num_w {
             let coord = index_to_coords::<4>(w_idx, 5);
 
@@ -366,5 +581,353 @@ mod tests {
         }
 
         println!("Checked codewords");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_decoder_tiny_rs_1_1_over_f5() -> Result<(), ReedSolomonError>{
+        let n = 1;
+        let k = 1;
+
+        let eval_points: Vec<FE5> = (0u64..n as u64).map(FE5::from).collect();
+        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, k);
+
+        // enumerate w = [a]
+        for a in 0u64..5 {
+            let message = vec![FE5::from(a)];
+            let cw = code.encode(&message);
+            let w = cw.clone();
+
+            let list = code.list_decoder(&w, 0.0)?; // 只允许距离 0
+
+            assert_eq!(
+                list.len(),
+                1,
+                "delta = 0.0 时，w = [{a}] has exactly one codeword match"
+            );
+            assert_eq!(list[0], cw, "codeword should match with message perfectly!");
+        }
+
+        Ok(())
+    }
+
+    /// Medium codebook: RS[4,2,3] over F5.
+    /// make 1 error symbol from a codeword；
+    /// - delta < dist => empty list
+    /// - delta = dist => exactly one match
+    #[test]
+    fn test_list_decoder_medium_rs_4_2_3_single_error() -> Result<(), ReedSolomonError> {
+        let n = 4;
+        let k = 2;
+
+        let eval_points: Vec<FE5> = (0u64..n as u64).map(FE5::from).collect();
+        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, k);
+
+        // a message, use [1,2] as an example
+        let message = vec![FE5::from(1), FE5::from(2)];
+        let cw = code.encode(&message);
+
+        // one error distance from message => w
+        let mut w = cw.clone();
+        w[1] = w[1] + FE5::from(1u64);
+
+        let dist = relative_hamming_distance(&cw, &w); // relative distance (== 1/4)
+
+        // 1) if delta < dist ==> {∅}
+        let list_tight = code.list_decoder(&w, dist - 1e-9)?;
+        assert!(
+            list_tight.is_empty(),
+            "if delta < dist, should be empty list, len = {}",
+            list_tight.len()
+        );
+
+        // 2) if delta == dist ==> {c}
+        let list = code.list_decoder(&w, dist)?;
+        assert_eq!(
+            list.len(),
+            1,
+            "delta == dist, should contain only 1 codeword, len = {}",
+            list.len()
+        );
+        assert_eq!(
+            list[0], cw,
+            "returns the original codeword，corresponding to the message = (1,2)"
+        );
+
+        Ok(())
+    }
+
+    /// Larger codebook: RS[6,4] over F17.
+    /// codebook size = 17⁴ = 83521 for scenarios cannot be verified easily
+    #[test]
+    fn test_list_decoder_large_rs_6_4_over_f17_single_error() -> Result<(), ReedSolomonError> {
+        let n = 6;
+        let k = 4;
+
+        // eval points = {0,1,2,3,4,5}
+        let eval_points: Vec<FE17> = (0u64..n as u64).map(FE17::from).collect();
+        let code: ReedSolomonCode<F17> = ReedSolomonCode::new(eval_points, k);
+
+        // a random message, use [3,5,7,11] as an example
+        let message = vec![
+            FE17::from(3),
+            FE17::from(5),
+            FE17::from(7),
+            FE17::from(11),
+        ];
+        let cw = code.encode(&message);
+
+        // create 1 symbol error
+        let mut w = cw.clone();
+        w[0] = w[0] + FE17::from(1u64);
+
+        let radius = relative_hamming_distance(&cw, &w); // 1/6
+
+        // delta = dist ==> {c}
+        let list = code.list_decoder(&w, radius)?;
+        assert_eq!(
+            list.len(),
+            1,
+            "large codebook 下，delta = dist, list len = {}",
+            list.len()
+        );
+        assert_eq!(
+            list[0], cw,
+            "large codebook unmatched original codeword"
+        );
+
+        Ok(())
+    }
+
+    
+    /// Test basic decode: round-trip encode → decode with no errors
+    #[test]
+    fn test_decode_no_errors() {
+        // RS[7, 3] over F_97
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        // Test message [5, 10, 15]
+        let message = vec![FE97::from(5), FE97::from(10), FE97::from(15)];
+        let codeword = code.encode(&message);
+
+        // Decode the codeword
+        let decoded = code.decode(&codeword).expect("decode should succeed");
+
+        assert_eq!(decoded, message, "decoded message should match original");
+    }
+
+    /// Test decode with multiple random messages
+    #[test]
+    fn test_decode_round_trip_multiple() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 10;
+        let k = 5;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        // Test with several different messages
+        let test_messages = vec![
+            vec![FE97::from(1), FE97::from(2), FE97::from(3), FE97::from(4), FE97::from(5)],
+            vec![FE97::from(0), FE97::from(0), FE97::from(0), FE97::from(0), FE97::from(1)],
+            vec![FE97::from(10), FE97::from(20), FE97::from(30), FE97::from(40), FE97::from(50)],
+        ];
+
+        for message in test_messages {
+            let codeword = code.encode(&message);
+            let decoded = code.decode(&codeword).expect("decode should succeed");
+            assert_eq!(decoded, message, "round-trip failed for message {:?}", message);
+        }
+    }
+
+    /// Test erasure decoding with no erasures
+    #[test]
+    fn test_erasure_decode_no_erasures() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(5), FE97::from(10), FE97::from(15)];
+        let codeword = code.encode(&message);
+
+        // Convert to Option (no erasures)
+        let received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        let decoded = code.decode_with_erasures(&received).expect("decode should succeed");
+
+        assert_eq!(decoded, message);
+    }
+
+    /// Test erasure decoding with 1 erasure
+    #[test]
+    fn test_erasure_decode_one_erasure() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(5), FE97::from(10), FE97::from(15)];
+        let codeword = code.encode(&message);
+
+        // Erase position 0
+        let mut received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        received[0] = None;
+
+        let decoded = code.decode_with_erasures(&received).expect("decode should succeed");
+        assert_eq!(decoded, message, "should recover from 1 erasure");
+    }
+
+    /// Test erasure decoding with exactly k erasures (minimum needed)
+    #[test]
+    fn test_erasure_decode_exactly_k_received() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(5), FE97::from(10), FE97::from(15)];
+        let codeword = code.encode(&message);
+
+        // Erase first n-k symbols, leaving exactly k
+        let mut received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        for i in 0..(n - k) {
+            received[i] = None;
+        }
+
+        let decoded = code.decode_with_erasures(&received).expect("decode should succeed");
+        assert_eq!(decoded, message, "should recover with exactly k symbols");
+    }
+
+    /// Test erasure decoding with maximum erasures (n - k)
+    #[test]
+    fn test_erasure_decode_max_erasures() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 10;
+        let k = 4;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(1), FE97::from(2), FE97::from(3), FE97::from(4)];
+        let codeword = code.encode(&message);
+
+        // Erase exactly n-k = 6 symbols (maximum allowed)
+        let mut received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        for i in 0..6 {
+            received[i] = None;
+        }
+
+        let decoded = code.decode_with_erasures(&received).expect("decode should succeed");
+        assert_eq!(decoded, message, "should recover from maximum erasures");
+    }
+
+    /// Test erasure decoding with random erasure patterns
+    #[test]
+    fn test_erasure_decode_random_positions() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 10;
+        let k = 4;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(7), FE97::from(14), FE97::from(21), FE97::from(28)];
+        let codeword = code.encode(&message);
+
+        // Erase positions 1, 3, 5 (3 erasures < n-k = 6)
+        let mut received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        received[1] = None;
+        received[3] = None;
+        received[5] = None;
+
+        let decoded = code.decode_with_erasures(&received).expect("decode should succeed");
+        assert_eq!(decoded, message, "should recover from random erasure pattern");
+    }
+
+    /// Test error case: too many erasures (more than n - k)
+    #[test]
+    fn test_erasure_decode_too_many_erasures() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(5), FE97::from(10), FE97::from(15)];
+        let codeword = code.encode(&message);
+
+        // Erase n-k+1 = 5 symbols (too many)
+        let mut received: Vec<Option<FE97>> = codeword.into_iter().map(Some).collect();
+        for i in 0..5 {
+            received[i] = None;
+        }
+
+        let result = code.decode_with_erasures(&received);
+        assert!(result.is_err(), "should fail with too many erasures");
+        assert_eq!(result.unwrap_err(), DecodeError::TooManyErrors);
+    }
+
+    /// Test error case: invalid received length
+    #[test]
+    fn test_decode_invalid_length() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        // Try to decode with wrong length
+        let received = vec![FE97::from(1), FE97::from(2), FE97::from(3)]; // length 3, expected 7
+
+        let result = code.decode(&received);
+        assert!(result.is_err(), "should fail with invalid length");
+        match result.unwrap_err() {
+            DecodeError::InvalidWordLength { expected, got } => {
+                assert_eq!(expected, 7);
+                assert_eq!(got, 3);
+            }
+            _ => panic!("expected InvalidWordLength error"),
+        }
+    }
+
+    /// Test decode with all-zeros message
+    #[test]
+    fn test_decode_zero_message() {
+        type F97 = U64PrimeField<97>;
+        type FE97 = U64FieldElement<97>;
+
+        let n = 7;
+        let k = 3;
+        let eval_points: Vec<FE97> = (1..=n).map(|i| FE97::from(i as u64)).collect();
+        let code = ReedSolomonCode::new(eval_points, k);
+
+        let message = vec![FE97::from(0), FE97::from(0), FE97::from(0)];
+        let codeword = code.encode(&message);
+        let decoded = code.decode(&codeword).expect("decode should succeed");
+
+        assert_eq!(decoded, message, "should handle all-zeros message");
     }
 }

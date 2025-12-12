@@ -31,3 +31,18 @@ pub enum ReedSolomonError {
     /// Message length does not match k.
     MessageLengthMismatch { expected: usize, got: usize },
 }
+
+/// MDS (Maximum Distance Separable) matrix error type.
+///
+/// Used for matrix operations and MDS validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MDSError {
+    /// Matrix is not square (rows ≠ cols).
+    NotSquare { rows: usize, cols: usize },
+
+    /// Matrix dimensions don't match expected size.
+    InvalidDimensions { expected: usize, got: usize },
+
+    /// A submatrix is singular (has zero determinant), so matrix is not MDS.
+    SingularSubmatrix,
+}

@@ -4,13 +4,19 @@ use crate::errors::CreationError;
 use crate::errors::DeserializationError;
 use crate::field::element::FieldElement;
 use crate::field::errors::FieldError;
-use crate::field::traits::{HasDefaultTranscript, IsFFTField, IsField, IsPrimeField};
+use crate::field::traits::{FieldWithCardinality, HasDefaultTranscript, IsFFTField, IsField, IsPrimeField};
 use crate::traits::{ByteConversion, Deserializable};
 
 /// Type representing prime fields over unsigned 64-bit integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct U64PrimeField<const MODULUS: u64>;
 pub type U64FieldElement<const MODULUS: u64> = FieldElement<U64PrimeField<MODULUS>>;
+
+impl<const MODULUS: u64> FieldWithCardinality for U64PrimeField<MODULUS> {
+    fn cardinality() -> u64 {
+        MODULUS
+    }
+}
 
 pub type F17 = U64PrimeField<17>;
 pub type FE17 = U64FieldElement<17>;

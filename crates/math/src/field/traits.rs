@@ -2,6 +2,7 @@ use super::{element::FieldElement, errors::FieldError};
 use crate::traits::ByteConversion;
 use crate::{errors::CreationError, unsigned_integer::traits::IsUnsignedInteger};
 use core::fmt::Debug;
+use crate::field::fields::u64_prime_field::U64PrimeField;
 
 /// Represents different configurations that powers of roots of unity can be in. Some of these may
 /// be necessary for FFT (as twiddle factors).
@@ -93,6 +94,11 @@ pub trait IsFFTField: IsField {
         let root = (0..log_power).fold(two_adic_primitive_root_of_unity, |acc, _| acc.square());
         Ok(root)
     }
+}
+
+/// Trait that returns the cardinality of the field (iff finite field)
+pub trait FieldWithCardinality {
+    fn cardinality() -> u64;
 }
 
 /// Trait to add field behaviour to a struct.
