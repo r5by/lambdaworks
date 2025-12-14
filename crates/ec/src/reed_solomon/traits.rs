@@ -125,6 +125,34 @@ pub trait IsLinearCode<F: IsField> {
     fn relative_min_weight(&self) -> f64 {
         self.minimal_distance() as f64 / self.length() as f64
     }
+
+    /// Johnson bound on list size.
+    ///
+    /// For a code C ⊆ Fⁿ with minimal relative distance μ,
+    /// if 0 < δ < 1 - sqrt(1 - μ), then:
+    ///
+    ///   |List[w, C, δ]| ≤ 1/ε_δ
+    ///
+    /// where ε_δ := 2 * sqrt(1 - μ) * (1 - sqrt(1 - μ) - δ).
+    ///
+    /// We return ceil(1/ε_δ) as an integer bound.
+    /// b.c. we use it to:
+    /// |List(w,C,δ)| ≤ 1/ε_δ so the lhs is always an integer
+    /// NOTE: if δ ↑ 1−sqrt(1−μ), johnson bound is approaching infinity (blows up), therefore
+    /// johnson bound is not a tight bound, given limited information (only delta), we can only
+    /// declare it's a formally valid bound (instead of a always-meaningful one)
+    #[inline]
+    fn johnson_bound(&self, delta: f64) -> usize {
+        let mu = self.relative_min_weight();
+        let sqrt_1_minus_mu = (1.0 - mu).sqrt();
+        let johnson_radius = 1.0 - sqrt_1_minus_mu;
+        debug_assert!(delta > 0.0 && delta < johnson_radius, "Johnson bound condition not satisfied: 0 < {} \
+        < 1 - sqrt(1 - {})", delta, mu);
+
+        let rhs_last_term = johnson_radius - delta;
+        let bound = 1.0 / (2.0 * sqrt_1_minus_mu * rhs_last_term);
+        bound.ceil() as usize
+    }
 }
 
 /// Trait for MDS (Maximum Distance Separable) codes.

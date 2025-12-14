@@ -46,6 +46,8 @@ where
     fn codewords (&self) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError>;
 
     fn check_codebook_size(&self, q: u64) -> Result<u64, ReedSolomonError>;
+
+    fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
 }
 
 /// Reed–Solomon code over field F.
@@ -277,6 +279,34 @@ where
         }
 
         Ok(total)
+    }
+
+    /// δ-close
+    /// Decide if w ∈ Fⁿ is δ-close to codewords C:
+    /// if there is some c ∈ C, s.t. Δ(c, w) ≤ δ, then w is δ-close to C
+    #[inline]
+    fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError> {
+        // Validate received word length
+        if w.len() != self.n {
+            return Err(ReedSolomonError::InvalidParameters {
+                n: self.n,
+                k: self.k,
+            });
+        }
+
+        if delta < 0.0 || delta > 1.0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        let codewords = self.codewords()?;
+
+        for cw in codewords.iter() {
+            if relative_hamming_distance(cw, w) <= delta {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 }
 
@@ -700,7 +730,50 @@ mod tests {
         Ok(())
     }
 
-    
+    #[test]
+    fn test_johnson_bound_rs_4_2_3_over_f5_full_enum() -> Result<(), ReedSolomonError> {
+        let n: usize = 4;
+        let k: usize = 2;
+
+        let eval_points: Vec<FE5> = (0u64..n as u64).map(FE5::from).collect();
+        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, k);
+
+        // μ = (n-k+1)/n = 3/4
+        let mu = (code.minimal_distance() as f64) / (code.length() as f64);
+        assert!((mu - 0.75).abs() < 1e-12);
+
+        // Johnson radius: 1 - sqrt(1 - μ) = 0.5
+        let j_radius = 1.0 - (1.0 - mu).sqrt();
+        assert!((j_radius - 0.5).abs() < 1e-12);
+
+        // choose δ strictly inside Johnson radius
+        let delta = 0.25;
+        assert!(delta > 0.0 && delta < j_radius);
+
+        // Johnson bound should be 1 in this case
+        let jb = code.johnson_bound(delta);
+        assert_eq!(jb, 4);
+
+        // Enumerate all w ∈ F5^4: 5^4 = 625
+        let total_w = 5u64.pow(n as u32);
+        for idx in 0..total_w {
+            let coords = crate::utils::index_to_coords::<4>(idx, 5);
+            let w: Vec<FE5> = coords.iter().map(|&x| FE5::from(x)).collect();
+
+            let list = code.list_decoder(&w, delta)?;
+            assert!(
+                list.len() <= jb,
+                "Johnson bound violated: |List| = {}, bound = {}, w = {:?}",
+                list.len(),
+                jb,
+                coords
+            );
+        }
+
+        Ok(())
+    }
+
+
     /// Test basic decode: round-trip encode → decode with no errors
     #[test]
     fn test_decode_no_errors() {
