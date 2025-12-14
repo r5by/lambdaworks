@@ -15,9 +15,9 @@ pub fn index_to_coords<const N: usize>(mut idx: u64, base: u64) -> [u64; N] {
 /// Convert a linear index `idx` in [0, base^N] in a k-dimensianl coordinates
 /// k is not decided during compile time
 pub fn index_to_coords_dynamic(mut idx: u64, base: u64, k: usize) -> Vec<u64> {
-    let mut coords = Vec::with_capacity(k);
+    let mut coords = vec![0u64; k];
     for i in 0..k {
-        coords.push(idx % base);
+        coords[i] = idx % base;
         idx /= base;
     }
     coords

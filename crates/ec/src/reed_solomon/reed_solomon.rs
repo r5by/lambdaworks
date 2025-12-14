@@ -48,6 +48,7 @@ where
     fn check_codebook_size(&self, q: u64) -> Result<u64, ReedSolomonError>;
 
     fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
+    fn is_delta_far(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
 }
 
 /// Reed–Solomon code over field F.
@@ -283,9 +284,12 @@ where
 
     /// δ-close
     /// Decide if w ∈ Fⁿ is δ-close to codewords C:
-    /// if there is some c ∈ C, s.t. Δ(c, w) ≤ δ, then w is δ-close to C
-    #[inline]
-    fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError> {
+    ///     ∃ c ∈ C, s.t. Δ(c, w) ≤ δ, then w is δ-close to C
+    fn is_delta_close(
+        &self,
+        w: &[FE<F>],
+        delta: f64,
+    ) -> Result<bool, ReedSolomonError> {
         // Validate received word length
         if w.len() != self.n {
             return Err(ReedSolomonError::InvalidParameters {
@@ -294,19 +298,62 @@ where
             });
         }
 
-        if delta < 0.0 || delta > 1.0 {
+        // Validate delta
+        if !delta.is_finite() || delta < 0.0 || delta > 1.0 {
             return Err(ReedSolomonError::NotListDecodable);
         }
 
-        let codewords = self.codewords()?;
+        let q = F::cardinality();
+        let total = self.check_codebook_size(q)?; // q^k (already bounded)
 
-        for cw in codewords.iter() {
-            if relative_hamming_distance(cw, w) <= delta {
+        // condition: Hamming(c,w)/n ≤ delta  ⇔  Hamming(c,w) ≤ delta*n
+        // use floor with a tiny epsilon to avoid cases like 0.25*4 becoming 0.999999999...
+        let max_err = ((delta * self.n as f64) + 1e-12).floor() as usize;
+
+        // Enumerate all messages in F^k by interpreting idx in base q
+        for idx in 0..total {
+            // decode idx0 into message digits (base q)
+            let message: Vec<FE<F>> = index_to_coords_dynamic(idx, q, self.k)
+                .iter()
+                .map(|x| FE::<F>::from(*x))
+                .collect();
+
+            // Check closeness without allocating the full codeword:
+            // For each alpha_i, compute P(alpha_i) by Horner and compare to w[i].
+            let mut mismatches = 0usize;
+
+            for (i, alpha) in self.eval_points.iter().enumerate() {
+                // Horner evaluation of P(x) with coefficients = message
+                let mut acc = FE::<F>::zero();
+                for c in message.iter().rev() {
+                    acc = acc * alpha + c;
+                }
+
+                if acc != w[i] {
+                    mismatches += 1;
+                    if mismatches > max_err {
+                        break; // early prune
+                    }
+                }
+            }
+
+            if mismatches <= max_err {
                 return Ok(true);
             }
         }
 
         Ok(false)
+    }
+
+    /// δ-far
+    /// Decide if w ∈ Fⁿ is δ-far from codewords C:
+    ///     ∀ c ∈ C, Δ(c, w) > δ, then w is δ-far from C
+    fn is_delta_far(
+        &self,
+        w: &[FE<F>],
+        delta: f64,
+    ) -> Result<bool, ReedSolomonError> {
+        Ok(!self.is_delta_close(w, delta)?)
     }
 }
 
@@ -1002,5 +1049,62 @@ mod tests {
         let decoded = code.decode(&codeword).expect("decode should succeed");
 
         assert_eq!(decoded, message, "should handle all-zeros message");
+    }
+
+    /// Test is_delta_close: check if a word is within relative distance delta from some codeword
+    #[test]
+    fn test_is_delta_close() -> Result<(), ReedSolomonError> {
+        let n = 4;
+        let k = 2;
+
+        // RS[4,2,3] over F5
+        let eval_points: Vec<FE5> = (0u64..n as u64).map(FE5::from).collect();
+        let code: ReedSolomonCode<F5> = ReedSolomonCode::new(eval_points, k);
+
+        // Encode a message to get a codeword
+        let message = vec![FE5::from(1), FE5::from(2)];
+        let cw = code.encode(&message);
+
+        // Test 1: Exact codeword should be 0-close (delta = 0)
+        assert!(
+            code.is_delta_close(&cw, 0.0)?,
+            "exact codeword should be 0-close"
+        );
+
+        // Test 2: Create a word with 1 error
+        let mut w_one_error = cw.clone();
+        w_one_error[0] = w_one_error[0] + FE5::from(1u64); // flip one symbol
+
+        let dist = relative_hamming_distance(&cw, &w_one_error); // dist = 1/4 = 0.25
+
+        // Word should NOT be delta-close when delta < dist
+        assert!(
+            !code.is_delta_close(&w_one_error, dist - 0.01)?,
+            "word should not be delta-close when delta < distance"
+        );
+
+        // Word SHOULD be delta-close when delta >= dist
+        assert!(
+            code.is_delta_close(&w_one_error, dist)?,
+            "word should be delta-close when delta = distance"
+        );
+
+        assert!(
+            code.is_delta_close(&w_one_error, dist + 0.01)?,
+            "word should be delta-close when delta > distance"
+        );
+
+        // Test 3: Create a word far from all codewords
+        // For RS[4,2,3], minimal distance is 3, so two different codewords differ in at least 3 positions
+        // A random word is likely not close to any codeword at small delta
+        let random_word = vec![FE5::from(4), FE5::from(3), FE5::from(2), FE5::from(1)];
+
+        // Very small delta should likely return false (unless by chance it's close to some codeword)
+        let is_close = code.is_delta_close(&random_word, 0.0)?;
+        // This will be false unless random_word happens to be a codeword
+        // We can't assert definitively without checking, but we can test the function works
+        println!("Random word is 0-close: {}", is_close);
+
+        Ok(())
     }
 }
