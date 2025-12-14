@@ -2,7 +2,6 @@ use super::{element::FieldElement, errors::FieldError};
 use crate::traits::ByteConversion;
 use crate::{errors::CreationError, unsigned_integer::traits::IsUnsignedInteger};
 use core::fmt::Debug;
-use crate::field::fields::u64_prime_field::U64PrimeField;
 
 /// Represents different configurations that powers of roots of unity can be in. Some of these may
 /// be necessary for FFT (as twiddle factors).

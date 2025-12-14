@@ -65,7 +65,7 @@ where
 pub struct ReedSolomonCode<F: IsField> {
     n: usize,
     k: usize,
-    eval_points: Vec<FE<F>>,
+    eval_domain: Vec<FE<F>>,  //a.k.a L
     _field: PhantomData<F>,
 }
 
@@ -96,7 +96,7 @@ impl<F: IsField> ReedSolomonCode<F> {
         Ok(Self {
             n,
             k,
-            eval_points,
+            eval_domain: eval_points,
             _field: PhantomData,
         })
     }
@@ -126,13 +126,13 @@ impl<F: IsField> ReedSolomonCode<F> {
             });
         }
 
-        Ok(evaluate_polynomial_on_points(message, &self.eval_points))
+        Ok(evaluate_polynomial_on_points(message, &self.eval_domain))
     }
 
     /// Internal helper used by `decode()` in the future to access the
     /// evaluation points if needed.
     pub fn evaluation_points(&self) -> &[FE<F>] {
-        &self.eval_points
+        &self.eval_domain
     }
 
     /// Erasure-only decoder for Reed–Solomon codes.
@@ -169,7 +169,7 @@ impl<F: IsField> ReedSolomonCode<F> {
 
         for (i, symbol_opt) in received.iter().enumerate() {
             if let Some(symbol) = symbol_opt {
-                non_erased_points.push(self.eval_points[i].clone());
+                non_erased_points.push(self.eval_domain[i].clone());
                 non_erased_values.push(symbol.clone());
             }
         }
@@ -322,7 +322,7 @@ where
             // For each alpha_i, compute P(alpha_i) by Horner and compare to w[i].
             let mut mismatches = 0usize;
 
-            for (i, alpha) in self.eval_points.iter().enumerate() {
+            for (i, alpha) in self.eval_domain.iter().enumerate() {
                 // Horner evaluation of P(x) with coefficients = message
                 let mut acc = FE::<F>::zero();
                 for c in message.iter().rev() {
@@ -437,7 +437,7 @@ impl<F: IsField> IsLinearCode<F> for ReedSolomonCode<F> {
         //
         // To decode: interpolate through (αᵢ, received[i]) for all i,
         // then extract the first k coefficients.
-        let polynomial = Polynomial::interpolate(&self.eval_points, received)
+        let polynomial = Polynomial::interpolate(&self.eval_domain, received)
             .map_err(|_| DecodeError::DecodingFailure)?;
 
         // Extract message from polynomial coefficients
@@ -517,7 +517,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::{println};
-    use itertools::iproduct;
     use super::*;
     use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField, F17, FE17};
     use crate::reed_solomon::traits::relative_hamming_distance;
@@ -571,7 +570,6 @@ mod tests {
     fn test_fact1_any_two_codewords_relative_distance_mu() -> Result<(), ReedSolomonError>{
         let n = 4;
         let k = 2;
-        let l = n - k + 1;
 
         let domain: Vec<FE17> = (0u64..n).map(FE17::from).collect();
         const FIELD_SIZE: u64 = 17;
@@ -585,7 +583,7 @@ mod tests {
         // test Fact 1: any two codewords' relative distance is greater or equal to the minimal relative distance of the code C ( l/n)
         let mu = C.relative_min_distance();
         for (i, cw_i) in codewords.iter().enumerate() {
-            for (j, cw_j) in codewords.iter().enumerate().skip(i + 1) {
+            for (_, cw_j) in codewords.iter().enumerate().skip(i + 1) {
                 let re_dist_ij = relative_hamming_distance(cw_i, cw_j);
                 assert!(re_dist_ij >= mu,
                         "codeword {}'s relative distance is not greater than or equal to the minimal relative distance of the code C (l/n) = {}",
@@ -825,7 +823,7 @@ mod tests {
     #[test]
     fn test_decode_no_errors() {
         // RS[7, 3] over F_97
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -846,7 +844,7 @@ mod tests {
     /// Test decode with multiple random messages
     #[test]
     fn test_decode_round_trip_multiple() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 10;
@@ -871,7 +869,7 @@ mod tests {
     /// Test erasure decoding with no erasures
     #[test]
     fn test_erasure_decode_no_erasures() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -892,7 +890,7 @@ mod tests {
     /// Test erasure decoding with 1 erasure
     #[test]
     fn test_erasure_decode_one_erasure() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -914,7 +912,7 @@ mod tests {
     /// Test erasure decoding with exactly k erasures (minimum needed)
     #[test]
     fn test_erasure_decode_exactly_k_received() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -938,7 +936,7 @@ mod tests {
     /// Test erasure decoding with maximum erasures (n - k)
     #[test]
     fn test_erasure_decode_max_erasures() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 10;
@@ -962,7 +960,7 @@ mod tests {
     /// Test erasure decoding with random erasure patterns
     #[test]
     fn test_erasure_decode_random_positions() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 10;
@@ -986,7 +984,7 @@ mod tests {
     /// Test error case: too many erasures (more than n - k)
     #[test]
     fn test_erasure_decode_too_many_erasures() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -1011,7 +1009,7 @@ mod tests {
     /// Test error case: invalid received length
     #[test]
     fn test_decode_invalid_length() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
@@ -1036,7 +1034,7 @@ mod tests {
     /// Test decode with all-zeros message
     #[test]
     fn test_decode_zero_message() {
-        type F97 = U64PrimeField<97>;
+        // type F97 = U64PrimeField<97>;
         type FE97 = U64FieldElement<97>;
 
         let n = 7;
