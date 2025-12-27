@@ -517,6 +517,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{println};
+    use std::collections::HashSet;
     use super::*;
     use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField, F17, FE17};
     use crate::reed_solomon::traits::relative_hamming_distance;
@@ -525,6 +526,9 @@ mod tests {
     // Use original U64PrimeField<5> for actual calculations
     type F5 = U64PrimeField<5>;
     type FE5 = U64FieldElement<5>;
+
+    type F7 = U64PrimeField<7>;
+    type FE7 = U64FieldElement<7>;
 
     /// Print all 25 codewords of the RS [4,2,3] code over F_5.
     #[test]
@@ -591,6 +595,136 @@ mod tests {
                 );
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_quotient_map() -> Result<(), ReedSolomonError>{
+        ///https://www.youtube.com/watch?v=MBDBrEr2XQg
+        /// slide ==> "Quotienting"
+        let n = 5;
+        let k = 3; // captures poly with degress ≤ k-1 = 2
+        let l = n - k + 1; // l=d_min=3 ==> ρ_unique = floor(l-1/ 2)=1
+
+        // RS[n=5, k=3]_F7 with eval points L={0,1,2,3,4}%7; {5, 6} ∉ L
+        let eval_points: Vec<FE7> = (0u64..5u64).map(FE7::from).collect();
+
+        // RS[F,L, d]
+        let rs_k2: ReedSolomonCode<F7> = ReedSolomonCode::new(eval_points.clone(), k);
+        let rs_k2_codebook = rs_k2.codewords()?;
+
+        // RS[F,L, d-1]
+        // For fact comparation
+        let rs_k1: ReedSolomonCode<F7> = ReedSolomonCode::new(eval_points.clone(), k - 1);
+        let rs_k1_codebook = rs_k1.codewords()?;
+
+        // unique decodable distance = floor(n-k /2) = 1/5
+        let rho_unique: f64 = 0.2;
+
+        // choose delta other than for fun (=2/5)
+        let delta: f64 = 0.4;
+
+        // Choose a ∉ L, we use p-1 here for example
+        let a = FE7::from(6u64);
+        // hold quotient map
+        let mut q: Vec<FE7> = Vec::with_capacity(n as usize);
+
+        // Pick a "true" low-degree polynomial g(x) = 1 + x + x^2 over F5 (deg ≤ 2)
+        // Its RS codeword over L: [g(0),g(1),g(2),g(3),g(4)] = [1,3,0,6,0]
+        let f = vec![FE7::from(1u64), FE7::from(1u64), FE7::from(1u64)];
+        let uX = rs_k2.encode(&f); // f_bar
+        /// Fact1:
+        /// 假如 u 即为 f_bar 并且 b=f(a)；则 q 一定在 RS[F,L,d-1]中
+        let b = Polynomial::new(&f).evaluate(&a);
+        for (i, x) in eval_points.iter().enumerate() {
+            let denom = *x - a;
+            assert_ne!(denom, FE7::zero(), "Denominator x-a must be non-zero since a ∉ L");
+
+            let qi = ((uX[i] - b) / denom)
+                .expect("division by non-zero denom should not fail");
+            q.push(qi);
+        }
+        assert!(rs_k1_codebook.contains(&q), "q is not in RS_k1_codebook");
+
+        q.clear();
+        /// Fact2:
+        /// u 为某个消息多项式 f (deg ≤ d) 在 L 上的求值
+        /// 如果你在点 a 上给了一个值 b，而这个 b 不等于任何“可能接近 u 的低度多项式”在 a 处的取值，
+        /// 那么把 u 做 quotient 得到的 q，就一定“离所有低一度 RS 码都很远”
+        // Construct u by flipping 1 position (so u is δ-close to exactly this f)
+        // u = [1,3,0,6,6] differs from g_cw=[1,3,0,6,0] in exactly 1 position
+        // if modify 2 position, then because F_7 is too small, we cannot choose b out of g_bar
+        // in the b-choose phase
+        let u: Vec<FE7> = vec![FE7::from(1u64), FE7::from(3u64), FE7::from(0u64),
+                               FE7::from(6u64), // can't change more
+                               FE7::from(6u64)]; // can only change 1 pos, even tho delta=2/5
+        // assert!((relative_hamming_distance(&u, &uX) - rho_unique).abs() < 1e-12);
+
+        // List decodable within distance delta
+        let list = rs_k2.list_decoder(&u, delta).expect("list decoding failed");
+
+        // toggle following to check for the δ == ρ scenario
+        // assert_eq!(list.len(), 1, "Expected unique list for unique decoding distance mu");
+        // assert_eq!(list[0], g_cw, "The unique close codeword should be g_cw");
+        // collect all distinct values g(a) among list candidates
+        let mut ga_set: HashSet<FE7> = HashSet::new();
+        for g_bar in list.iter() {
+            let g = rs_k2.decode(g_bar).expect("decode failed");
+            let g_poly = Polynomial::new(&g);
+            let g_at_a = g_poly.evaluate(&a); // g(a)
+
+            ga_set.insert(g_at_a);
+        }
+
+        // choose b ∈ F7 such that b ∉ {g(a)} for all g in g_set
+        let b = (0u64..7u64)
+            .map(FE7::from)
+            .find(|cand| !ga_set.contains(cand))
+            .expect("No available b: ga_set covered entire field (try smaller delta or larger field)");
+
+        // --- Fact2: quotient map ---
+        // Define q over L by: q(x) = (u(x) - b) / (x - a), for each x in L.
+        // Since a ∉ L, all denominators are non-zero.
+        for (i, x) in eval_points.iter().enumerate() {
+            let denom = *x - a;
+            assert_ne!(denom, FE7::zero(), "Denominator x-a must be non-zero since a ∉ L");
+
+            let qi = ((u[i] - b) / denom)
+                .expect("division by non-zero denom should not fail");
+            q.push(qi);
+        }
+
+        // Fact2 claim: q is δ-far from RS[F, L, d-1], i.e. from RS with k' = k-1
+        // In our parametrization: rs_k1 is RS[n=5, k=2], capturing degree < 2 polynomials.
+        //
+        // Check 1 (strong):
+        // We'll compare against RS with degree < 1, i.e. constants (k=1)
+        // a.k.a for every codeword in RS[F_5, L, 2], relative distance > delta.
+
+        for (idx, cw) in rs_k1_codebook.iter().enumerate() {
+            let dist = relative_hamming_distance(&q, cw);
+            assert!(
+                dist > delta,
+                "Fact2 violated: found cw#{} in RS_k1 within distance {} <= delta {}.\nq={:?}\ncw={:?}",
+                idx,
+                dist,
+                delta,
+                q,
+                cw
+            );
+        }
+
+        // Check 2 (convenience): list decode within δ should return empty.
+        // (This is equivalent if list_decoder enumerates all codewords.)
+        let q_list = rs_k1
+            .list_decoder(&q, delta)
+            .expect("list decoding q against rs_k1 failed");
+        assert!(
+            q_list.is_empty(),
+            "Fact2 violated: q is NOT δ-far; list_decoder found {} candidates",
+            q_list.len()
+        );
 
         Ok(())
     }
