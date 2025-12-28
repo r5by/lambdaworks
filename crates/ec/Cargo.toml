@@ -9,6 +9,9 @@ license.workspace = true
 lambdaworks-math = { workspace = true, features = ["alloc"] }
 itertools = "0.10.5"
 
+[dev-dependencies]
+lambdaworks_stark = { package = "stark-platinum-prover", path = "../provers/stark" }
+
 [features]
 default = ["std"]
 std = ["lambdaworks-math/std"]

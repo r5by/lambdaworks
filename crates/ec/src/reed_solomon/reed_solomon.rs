@@ -1257,6 +1257,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_rs_8fold_is_still_rs_codeword() -> Result<(), ReedSolomonError> {
+        // 1) Import the 8-fold coefficient folding you just implemented
+        use lambdaworks_stark::fri::fri_functions::fold_polynomial_fft;
+        use lambdaworks_math::polynomial::Polynomial;
+
+        // 2) Field setup (keep the same field as your previous attempt)
+        const MODULUS: u64 = 293;
+        type Fp = lambdaworks_math::field::fields::u64_prime_field::U64PrimeField<MODULUS>;
+        type FE = lambdaworks_math::field::element::FieldElement<Fp>;
+
+        // 3) Choose RS parameters so that:
+        //    - 8-fold is NON-CONSTANT
+        //    - compressed codebook size q^{k'} is <= MAX_CODEWORDS
+        //
+        // We enforce k' = ceil(k/8) = 2  -> k ∈ [9..16], pick k=9 (minimal)
+        let n: usize = 64;
+        let k: usize = 9;
+        let w: usize = 3; // 8-fold
+
+        let k_compressed: usize = (k + (1usize << w) - 1) >> w; // ceil(k / 8)
+        assert_eq!(k_compressed, 2);
+
+        // Evaluation set L = {0,1,...,n-1} ⊂ Fp, distinct because n < p.
+        let eval_points: Vec<FE> = (0u64..(n as u64)).map(FE::from).collect();
+
+        // Compressed RS[n, k_compressed]
+        let rs_compressed: ReedSolomonCode<Fp> = ReedSolomonCode::new(eval_points.clone(), k_compressed);
+
+        // Non-zero folding challenge
+        let beta = FE::from(5u64);
+
+        // 4) Construct a message polynomial f(X) of degree < k,
+        //    with coefficients only at positions 0 and 8 to guarantee the 8-fold is linear and non-constant:
+        //
+        //    f(X) = a0 + a8 * X^8
+        //    After 8-fold: g(X) = a0 + a8 * X
+        //
+        // This ensures:
+        //   - g is NOT constant (degree 1)
+        //   - g degree < k_compressed (=2), so g|_L must be in RS[n,2].
+        let mut coeffs = vec![FE::zero(); k];
+        coeffs[0] = FE::from(3u64); // a0
+        coeffs[8] = FE::from(7u64); // a8
+        let f = Polynomial::new(&coeffs);
+        assert!(f.degree() < k);
+
+        // 5) Fold coefficients: g = 8-fold(f, beta)
+        let g = fold_polynomial_fft(&f, &beta, w);
+
+        // g should be linear (non-constant)
+        assert_eq!(g.degree(), 1);
+
+        // 6) Form the folded codeword u_fold = g|_L
+        let u_fold: Vec<FE> = eval_points.iter().map(|x| g.evaluate(x)).collect();
+
+        // 7) Verify membership via codebook enumeration (safe now: 293^2 = 85849 <= 1,048,576)
+        let rs_compressed_codebook = rs_compressed.codewords()?;
+        assert!(
+            rs_compressed_codebook.contains(&u_fold),
+            "8-fold codeword should lie in RS[n, ceil(k/8)]"
+        );
+
+        Ok(())
+    }
+
+
 
     /// Full enumeration test over F_5^4 to verify the unique decoding
     /// distance (Fact 3) for the [4,2,3] Reed–Solomon code.
