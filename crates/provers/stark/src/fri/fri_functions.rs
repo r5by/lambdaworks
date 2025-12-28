@@ -29,6 +29,46 @@ where
     even_poly + odd_poly
 }
 
+pub fn fold_polynomial_fft<F> (
+    poly: &Polynomial<FieldElement<F>>,
+    beta: &FieldElement<F>,
+    w: usize,
+) -> Polynomial<FieldElement<F>>
+where
+    F: IsField,
+{
+    if w == 0 {
+        /// 2^0-fold means "no folding"
+        return poly.clone();
+    }
+
+    let coeffs = poly.coefficients();
+    if coeffs.is_empty() {
+        return Polynomial::new(&[]);
+    }
+
+    let m: usize = 1usize << w;  // m = 2^w
+    let mut out: Vec<FieldElement<F>> = Vec::with_capacity((coeffs.len() + m - 1) >> w);
+
+    // For each block [a_{t*m}, ..., a_{t*m+m-1}] compute Σ a_{t*m+j} * beta^j
+    for base in (0..coeffs.len()).step_by(m) {
+        let mut acc = FieldElement::<F>::zero();
+        let mut pow = FieldElement::<F>::one(); // beta^0
+
+        for j in 0..m {
+            let idx = base + j;
+            if idx < coeffs.len() {
+                acc += coeffs[idx].clone() * pow.clone();
+            }
+            pow *= beta.clone(); // next power
+        }
+
+        out.push(acc);
+    }
+
+    Polynomial::new(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::fold_polynomial;
@@ -447,4 +487,50 @@ mod tests {
         let folded_eval = folded.evaluate(&x_squared);
         assert_eq!(folded_eval, manual_result);
     }
+
+    #[test]
+    fn test_fold_polynomial_fft_matches_iterated_2folds_for_8way() {
+        use super::{fold_polynomial, fold_polynomial_fft};
+
+        // Use small prime field for easy manual sanity
+        let p = Polynomial::new(&[
+            FE::new(10),
+            FE::new(11),
+            FE::new(12),
+            FE::new(13),
+            FE::new(14),
+            FE::new(15),
+            FE::new(16),
+            FE::new(17),
+            FE::new(18),
+            FE::new(19),
+            FE::new(20),
+            FE::new(21),
+            FE::new(22),
+            FE::new(23),
+            FE::new(24),
+            FE::new(25),
+            FE::new(26), // length 17 (not multiple of 8) -> tests padding behavior
+        ]);
+
+        let beta = FE::new(5);
+        let w = 3; // 8-way folding
+
+        // One-shot 8-way folding
+        let folded_fft = fold_polynomial_fft(&p, &beta, w);
+
+        // Theory-equivalent: do w rounds of 2-fold with challenges β^(2^t)
+        // After 3 rounds: weights become 1,β,β^2,...,β^7 inside each size-8 block
+        let mut folded_iter = p.clone();
+        for t in 0..w {
+            let gamma = beta.pow((1u64) << t); // β, β^2, β^4
+            folded_iter = fold_polynomial(&folded_iter, &gamma);
+        }
+
+        assert_eq!(folded_fft, folded_iter);
+
+        // Extra sanity: output length should be ceil(17/8)=3
+        assert_eq!(folded_fft.coefficients().len(), 3);
+    }
+
 }
