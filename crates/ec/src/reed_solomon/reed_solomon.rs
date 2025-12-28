@@ -6,7 +6,7 @@ use lambdaworks_math::field::traits::{FieldWithCardinality, IsField};
 use lambdaworks_math::polynomial::Polynomial;
 
 use crate::reed_solomon::traits::{hamming_distance, relative_hamming_distance, DecodeError, IsLinearCode, IsMDSCode, FE};
-use crate::utils::index_to_coords_dynamic;
+use crate::utils::{index_to_coords_dynamic};
 
 /// Reed–Solomon specific error type.
 ///
@@ -36,6 +36,15 @@ pub enum ReedSolomonError {
     },
 }
 
+/// A tiny deterministic xorshift64 PRNG (no external deps).
+#[inline]
+fn xorshift64(mut x: u64) -> u64 {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
+}
+
 /// Given a w ∈ Fⁿ and δ, returns a list of codewords whose relative distance is less than δ
 pub trait IsListDecodable<F>: IsLinearCode<F>
 where
@@ -47,8 +56,119 @@ where
 
     fn check_codebook_size(&self, q: u64) -> Result<u64, ReedSolomonError>;
 
+    /// is_delta_close fallback to this (for large field)
+    fn is_delta_close_via_interpolation(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
+
     fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
     fn is_delta_far(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError>;
+
+    /// Find `count` many words in F^n that are δ-close to this code.
+    ///
+    /// This is useful for experiments (e.g., proximity-gap demos).
+    fn find_delta_close_words(
+        &self,
+        delta: f64,
+        count: usize,
+    ) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError>;
+
+
+    /// Find `count` many words in F^n that are δ-far from this code.
+    ///
+    /// This is useful for experiments (e.g., proximity-gap demos).
+    /// For large fields, use RandomSampling; for tiny fields, DfsEnumerate is deterministic.
+    fn find_delta_far_words(
+        &self,
+        delta: f64,
+        count: usize,
+        mode: SearchMode,
+    ) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError> {
+        let n = self.length();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        if !delta.is_finite() || delta < 0.0 || delta > 1.0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        let mut found: Vec<Vec<FE<F>>> = Vec::with_capacity(count);
+
+        // push if δ-far and unique
+        let mut try_push = |found: &mut Vec<Vec<FE<F>>>, w: Vec<FE<F>>| -> Result<(), ReedSolomonError> {
+            if self.is_delta_far(&w, delta)? && !found.iter().any(|x| x == &w) {
+                found.push(w);
+            }
+            Ok(())
+        };
+
+        match mode {
+            SearchMode::RandomSampling { seed, max_trials } => {
+                let q = F::cardinality();
+                if q == 0 {
+                    return Err(ReedSolomonError::NotListDecodable);
+                }
+
+                let mut state = seed;
+                for _ in 0..max_trials {
+                    if found.len() >= count {
+                        break;
+                    }
+
+                    let mut w = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        state = xorshift64(state);
+                        let x = state % q;
+                        w.push(FE::<F>::from(x));
+                    }
+                    try_push(&mut found, w)?;
+                }
+            }
+
+            SearchMode::DfsEnumerate { max_nodes } => {
+                let q = F::cardinality();
+                if q == 0 {
+                    return Err(ReedSolomonError::NotListDecodable);
+                }
+
+                // DFS as a base-q counter with an explicit node budget.
+                let mut digits = vec![0u64; n];
+                let mut visited = 0u64;
+
+                loop {
+                    if visited >= max_nodes || found.len() >= count {
+                        break;
+                    }
+                    visited += 1;
+
+                    let w = digits.iter().copied().map(FE::<F>::from).collect::<Vec<_>>();
+                    try_push(&mut found, w)?;
+
+                    // increment digits (base q)
+                    let mut pos = 0usize;
+                    loop {
+                        if pos == n {
+                            // exhausted
+                            visited = max_nodes;
+                            break;
+                        }
+                        digits[pos] += 1;
+                        if digits[pos] < q {
+                            break;
+                        }
+                        digits[pos] = 0;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+
+        if found.len() < count {
+            // For tests/experiments, failing fast is better than returning a short list silently.
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        Ok(found)
+    }
 }
 
 /// Reed–Solomon code over field F.
@@ -203,6 +323,16 @@ impl<F: IsField> ReedSolomonCode<F> {
     }
 }
 
+/// Search strategy for finding δ-far words.
+/// - RandomSampling: suitable for large fields.
+/// - DfsEnumerate: only for tiny fields (e.g. F5/F7/F17), bounded by max_nodes.
+#[derive(Clone, Copy, Debug)]
+pub enum SearchMode {
+    RandomSampling { seed: u64, max_trials: u64 },
+    DfsEnumerate { max_nodes: u64 },
+}
+
+
 impl<F> IsListDecodable<F> for ReedSolomonCode<F>
 where
     F: IsField + FieldWithCardinality
@@ -282,14 +412,91 @@ where
         Ok(total)
     }
 
-    /// δ-close
-    /// Decide if w ∈ Fⁿ is δ-close to codewords C:
-    ///     ∃ c ∈ C, s.t. Δ(c, w) ≤ δ, then w is δ-close to C
-    fn is_delta_close(
+    fn is_delta_close_via_interpolation(
         &self,
         w: &[FE<F>],
         delta: f64,
     ) -> Result<bool, ReedSolomonError> {
+        // Validate length
+        if w.len() != self.n {
+            return Err(ReedSolomonError::InvalidParameters { n: self.n, k: self.k });
+        }
+        // Validate delta
+        if !delta.is_finite() || delta < 0.0 || delta > 1.0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        let n = self.n;
+        let k = self.k;
+
+        // Need at least k points to interpolate a degree<k polynomial.
+        if k == 0 || k > n {
+            return Err(ReedSolomonError::InvalidParameters { n, k });
+        }
+
+        // max mismatches allowed
+        let max_err = ((delta * n as f64) + 1e-12).floor() as usize;
+        let min_agree = n - max_err;
+
+        // If min_agree < k, interpolation-based check is still valid but becomes weak;
+        // We keep it anyway.
+        // Enumerate all k-subsets of indices [0..n)
+        let mut idxs: Vec<usize> = (0..k).collect();
+
+        loop {
+            // Build interpolation set
+            let mut xs = Vec::with_capacity(k);
+            let mut ys = Vec::with_capacity(k);
+            for &i in idxs.iter() {
+                xs.push(self.eval_domain[i].clone());
+                ys.push(w[i].clone());
+            }
+
+            // Interpolate polynomial through (xs, ys)
+            // If interpolation fails (shouldn't in a field with distinct xs), skip.
+            if let Ok(poly) = Polynomial::interpolate(&xs, &ys) {
+                // Evaluate on all domain points and count matches
+                let mut agree = 0usize;
+                for (i, alpha) in self.eval_domain.iter().enumerate() {
+                    if poly.evaluate(alpha) == w[i] {
+                        agree += 1;
+                    }
+                }
+                if agree >= min_agree {
+                    return Ok(true);
+                }
+            }
+
+            // next combination (lexicographic)
+            // standard k-combination increment
+            let mut pos = k;
+            while pos > 0 {
+                pos -= 1;
+                if idxs[pos] != pos + (n - k) {
+                    break;
+                }
+            }
+            if idxs[0] == n - k && pos == 0 && idxs[pos] == pos + (n - k) {
+                break;
+            }
+            idxs[pos] += 1;
+            for j in (pos + 1)..k {
+                idxs[j] = idxs[j - 1] + 1;
+            }
+
+            // termination check
+            if idxs[0] > n - k {
+                break;
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// δ-close
+    /// Decide if w ∈ Fⁿ is δ-close to codewords C:
+    ///     ∃ c ∈ C, s.t. Δ(c, w) ≤ δ, then w is δ-close to C
+    fn is_delta_close(&self, w: &[FE<F>], delta: f64) -> Result<bool, ReedSolomonError> {
         // Validate received word length
         if w.len() != self.n {
             return Err(ReedSolomonError::InvalidParameters {
@@ -297,46 +504,40 @@ where
                 k: self.k,
             });
         }
-
         // Validate delta
         if !delta.is_finite() || delta < 0.0 || delta > 1.0 {
             return Err(ReedSolomonError::NotListDecodable);
         }
 
         let q = F::cardinality();
-        let total = self.check_codebook_size(q)?; // q^k (already bounded)
+        // If codebook too large, fallback to interpolation-based proximity test.
+        if !self.check_codebook_size(q).is_ok() {
+            return self.is_delta_close_via_interpolation(w, delta);
+        }
 
-        // condition: Hamming(c,w)/n ≤ delta  ⇔  Hamming(c,w) ≤ delta*n
-        // use floor with a tiny epsilon to avoid cases like 0.25*4 becoming 0.999999999...
+        // ---- Full enumeration version (small field) ----
+        let total = self.check_codebook_size(q)?;
         let max_err = ((delta * self.n as f64) + 1e-12).floor() as usize;
 
-        // Enumerate all messages in F^k by interpreting idx in base q
         for idx in 0..total {
-            // decode idx0 into message digits (base q)
             let message: Vec<FE<F>> = index_to_coords_dynamic(idx, q, self.k)
                 .iter()
                 .map(|x| FE::<F>::from(*x))
                 .collect();
 
-            // Check closeness without allocating the full codeword:
-            // For each alpha_i, compute P(alpha_i) by Horner and compare to w[i].
             let mut mismatches = 0usize;
-
             for (i, alpha) in self.eval_domain.iter().enumerate() {
-                // Horner evaluation of P(x) with coefficients = message
                 let mut acc = FE::<F>::zero();
                 for c in message.iter().rev() {
                     acc = acc * alpha + c;
                 }
-
                 if acc != w[i] {
                     mismatches += 1;
                     if mismatches > max_err {
-                        break; // early prune
+                        break;
                     }
                 }
             }
-
             if mismatches <= max_err {
                 return Ok(true);
             }
@@ -355,6 +556,79 @@ where
     ) -> Result<bool, ReedSolomonError> {
         Ok(!self.is_delta_close(w, delta)?)
     }
+
+    fn find_delta_close_words(
+        &self,
+        delta: f64,
+        count: usize,
+    ) -> Result<Vec<Vec<FE<F>>>, ReedSolomonError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+
+        if !delta.is_finite() || delta < 0.0 || delta > 1.0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        let q = F::cardinality();
+        if q == 0 {
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        // t = floor(delta * n): positions that need to be changed
+        let t = ((delta * self.n as f64) + 1e-12).floor() as usize;
+
+        //init state, updated when a word is successfully generated
+        let mut state: u64 = 0xD1CE_F00Du64;
+
+        let mut out: Vec<Vec<FE<F>>> = Vec::with_capacity(count);
+
+        // Prevent freezing in extreme scenario
+        let max_trials: usize = count.saturating_mul(10_000).max(10_000);
+        let mut trials: usize = 0;
+
+        while out.len() < count && trials < max_trials {
+            trials += 1;
+
+            // 1) random message ∈ F^k（sample k directly to avoid computing q^k）
+            let mut msg: Vec<FE<F>> = Vec::with_capacity(self.k);
+            for _ in 0..self.k {
+                state = xorshift64(state);
+                let v = state % q;
+                msg.push(FE::<F>::from(v));
+            }
+
+            // 2) encode into a codeword（0-close）
+            let mut w = self.encode(&msg);
+
+            // 3) flip over t positions => accurately control Δ(w, C) ≤ delta
+            if t > 0 {
+                use std::collections::HashSet;
+                let mut used: HashSet<usize> = HashSet::with_capacity(t);
+
+                while used.len() < t {
+                    state = xorshift64(state);
+                    let pos = (state as usize) % self.n;
+                    if used.insert(pos) {
+                        w[pos] = w[pos].clone() + FE::<F>::one();
+                    }
+                }
+            }
+
+            // 4) ensure δ-close
+            if self.is_delta_close(&w, delta)? {
+                out.push(w);
+            }
+        }
+
+        if out.len() < count {
+            // should never happen, but just in case...
+            return Err(ReedSolomonError::NotListDecodable);
+        }
+
+        Ok(out)
+    }
+
 }
 
 /// Naive polynomial evaluation backend: Horner's method on each point.
@@ -728,6 +1002,261 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    #[ignore = "slow: proximity-gap experiment over large field"]
+    fn test_exp_approximity_gap_theorem() -> Result<(), ReedSolomonError> {
+        use super::*;
+        use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField};
+
+        // Larger prime field to better observe the |F| effect
+        type Fp = U64PrimeField<65537>;
+        type FEp = U64FieldElement<65537>;
+
+        // RS parameters
+        let n: usize = 5;
+        let k: usize = 3; // deg < 3
+        let eval_points: Vec<FEp> = (0u64..n as u64).map(FEp::from).collect();
+        let code: ReedSolomonCode<Fp> = ReedSolomonCode::new(eval_points, k);
+
+        // δ = 0.2 => at most 1 mismatch out of 5
+        let delta: f64 = 0.2;
+
+        // u0, u1: δ-close
+        let close = code.find_delta_close_words(delta, 3)?;
+        let u0 = close[0].clone();
+        let u1 = close[1].clone();
+        // let u2 = close[2].clone();
+
+        assert!(code.is_delta_close(&u0, delta)?);
+        assert!(code.is_delta_close(&u1, delta)?);
+        // assert!(code.is_delta_close(&u2, delta)?);
+
+        // u2: δ-far (random sampling)
+        let far = code.find_delta_far_words(
+            delta,
+            1,
+            SearchMode::RandomSampling {
+                seed: 0xC0FFEE_u64,
+                max_trials: 500_000,
+            },
+        )?;
+        let u2 = far[0].clone();
+        assert!(code.is_delta_far(&u2, delta)?);
+
+        // u^(r) = u0 + r*u1 + r^2*u2
+        // contrapositive intuition: even if only one component (u2) is δ-far,
+        // random linear combination should still be δ-far with high probability.
+        let num_r_samples: u64 = Fp::cardinality(); // full test
+        let mut num_close = 0usize;
+
+        for i in 0..num_r_samples {
+
+            let r = FEp::from(i);
+            let r2 = r * r;
+
+            let ur: Vec<FEp> = (0..n)
+                .map(|i| u0[i] + r * u1[i] + r2 * u2[i])
+                .collect();
+
+            if code.is_delta_close(&ur, delta)? {
+                num_close += 1;
+            }
+        }
+
+        let freq = (num_close as f64) / (num_r_samples as f64);
+        println!(
+            "[proximity-gap contrapositive demo] |F|={}, n={}, k={}, delta={}, close_count={}, samples={}, freq={}",
+            Fp::cardinality(),
+            n,
+            k,
+            delta,
+            num_close,
+            num_r_samples,
+            freq
+        );
+
+        assert!(
+            freq < 0.10,
+            "Too many r made u^(r) δ-close (freq={}). Increase field size / samples or tweak delta.",
+            freq
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "slow-ish: correlated proximity experiment (but no codebook enumeration)"]
+    fn test_exp_correlated_proximity() -> Result<(), ReedSolomonError> {
+        use super::*;
+        use std::collections::HashSet;
+        use lambdaworks_math::field::fields::u64_prime_field::{U64FieldElement, U64PrimeField};
+
+        // A larger prime field is fine here because we NEVER enumerate the codebook.
+        type Fp = U64PrimeField<65537>;
+        type FEp = U64FieldElement<65537>;
+
+        // --- parameters ---
+        let n: usize = 16;      // a bit larger than 5 to make the phenomenon clearer
+        let k: usize = 3;       // deg < 3
+        let delta: f64 = 0.25;  // t=floor(delta*n)=4 errors
+
+        // eval domain L = {0,1,...,n-1}
+        let eval_points: Vec<FEp> = (0u64..n as u64).map(FEp::from).collect();
+        let code: ReedSolomonCode<Fp> = ReedSolomonCode::new(eval_points, k);
+
+        // pick 't' distinct positions in [0, n)
+        fn pick_positions(mut state: u64, n: usize, t: usize) -> (u64, Vec<usize>) {
+            let mut used: HashSet<usize> = HashSet::with_capacity(t);
+            while used.len() < t {
+                state = xorshift64(state);
+                used.insert((state as usize) % n);
+            }
+            let mut v: Vec<usize> = used.into_iter().collect();
+            v.sort_unstable();
+            (state, v)
+        }
+
+        // sample a random message (length k) and encode it
+        fn sample_message_and_codeword(
+            mut state: u64,
+            q: u64,
+            code: &ReedSolomonCode<Fp>,
+            k: usize,
+        ) -> (u64, Vec<FEp>, Vec<FEp>) {
+            let mut msg: Vec<FEp> = Vec::with_capacity(k);
+            for _ in 0..k {
+                state = xorshift64(state);
+                msg.push(FEp::from(state % q));
+            }
+            let cw = code.encode(&msg);
+            (state, msg, cw)
+        }
+
+        // apply "+1" corruption on specified positions
+        fn corrupt_at_positions(w: &mut [FEp], pos: &[usize]) {
+            for &i in pos {
+                // avoid move-out: clone the old value
+                let old = w[i].clone();
+                w[i] = old + FEp::one();
+            }
+        }
+
+        // build linear combination of codewords: c0 + r*c1 + r^2*c2  (pointwise)
+        fn combine3(c0: &[FEp], c1: &[FEp], c2: &[FEp], r: &FEp) -> Vec<FEp> {
+            let r2 = r * r;
+            (0..c0.len())
+                .map(|i| c0[i].clone() + r.clone() * c1[i].clone() + r2.clone() * c2[i].clone())
+                .collect()
+        }
+
+        // relative distance to witness codeword (no need for is_delta_close())
+        fn rel_dist_to(w: &[FEp], cw: &[FEp]) -> f64 {
+            relative_hamming_distance(w, cw)
+        }
+
+        // --- prepare 3 honest codewords c0,c1,c2 ---
+        let q = Fp::cardinality();
+        let mut state: u64 = 0xC0FFEE_BADC0FFE;
+
+        let (s1, _m0, c0) = sample_message_and_codeword(state, q, &code, k);
+        let (s2, _m1, c1) = sample_message_and_codeword(s1, q, &code, k);
+        let (s3, _m2, c2) = sample_message_and_codeword(s2, q, &code, k);
+        state = s3;
+
+        // error budget: t positions
+        let t: usize = ((delta * n as f64) + 1e-12).floor() as usize;
+        assert!(t > 0, "choose delta so that t=floor(delta*n) > 0");
+
+        // ==============
+        // Case A: CORRELATED proximity (same error set E for all u_j)
+        // ==============
+        let (s4, e_pos) = pick_positions(state, n, t);
+        state = s4;
+
+        let mut u0_corr = c0.clone();
+        let mut u1_corr = c1.clone();
+        let mut u2_corr = c2.clone();
+        corrupt_at_positions(&mut u0_corr, &e_pos);
+        corrupt_at_positions(&mut u1_corr, &e_pos);
+        corrupt_at_positions(&mut u2_corr, &e_pos);
+
+        // sample r's and estimate frequency of "u^(r) is δ-close" witnessed by c^(r)
+        let r_samples: u64 = Fp::cardinality(); // keep it reasonably fast
+        let mut corr_close = 0usize;
+
+        for i in 0..r_samples {
+            let r = FEp::from(i);
+            let ur = combine3(&u0_corr, &u1_corr, &u2_corr, &r);
+            let cr = combine3(&c0, &c1, &c2, &r); // witness codeword in RS
+
+            let dist = rel_dist_to(&ur, &cr);
+            if dist <= delta {
+                corr_close += 1;
+            } else {
+                // This should essentially never happen (mathematically dist <= t/n always).
+                panic!(
+                    "Correlated case unexpectedly δ-far: dist={}, delta={}, E_size={}, n={}",
+                    dist, delta, t, n
+                );
+            }
+        }
+
+        let corr_freq = (corr_close as f64) / (r_samples as f64);
+        println!(
+            "[correlated proximity] n={}, k={}, |F|={}, delta={}, t={}, r_samples={}, close_freq={}",
+            n, k, q, delta, t, r_samples, corr_freq
+        );
+        assert!(
+            corr_freq > 0.99,
+            "Correlated case should be almost always δ-close (witnessed by c^(r)). freq={}",
+            corr_freq
+        );
+
+        // ==============
+        // Case B: UNCORRELATED proximity (different error sets for u0,u1,u2)
+        // ==============
+        let (s5, e0) = pick_positions(state, n, t);
+        let (s6, e1) = pick_positions(s5, n, t);
+        let (s7, e2) = pick_positions(s6, n, t);
+        state = s7;
+
+        let mut u0_unc = c0.clone();
+        let mut u1_unc = c1.clone();
+        let mut u2_unc = c2.clone();
+        corrupt_at_positions(&mut u0_unc, &e0);
+        corrupt_at_positions(&mut u1_unc, &e1);
+        corrupt_at_positions(&mut u2_unc, &e2);
+
+        let mut unc_close = 0usize;
+        for i in 0..r_samples {
+            let r = FEp::from(i);
+            let ur = combine3(&u0_unc, &u1_unc, &u2_unc, &r);
+            let cr = combine3(&c0, &c1, &c2, &r);
+
+            let dist = rel_dist_to(&ur, &cr);
+            if dist <= delta {
+                unc_close += 1;
+            }
+        }
+
+        let unc_freq = (unc_close as f64) / (r_samples as f64);
+        println!(
+            "[uncorrelated baseline] n={}, k={}, |F|={}, delta={}, t={}, r_samples={}, close_freq={}",
+            n, k, q, delta, t, r_samples, unc_freq
+        );
+
+        // We only need a qualitative separation.
+        // If this ever becomes flaky, increase n, or increase r_samples, or reduce delta a bit (keeping t>0).
+        assert!(
+            unc_freq < 0.50,
+            "Uncorrelated case should have substantially lower close frequency. freq={}",
+            unc_freq
+        );
+
+        Ok(())
+    }
+
 
     /// Full enumeration test over F_5^4 to verify the unique decoding
     /// distance (Fact 3) for the [4,2,3] Reed–Solomon code.
