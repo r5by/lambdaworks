@@ -33,6 +33,10 @@ impl<const MODULUS: u64> IsField for U64PrimeField<MODULUS> {
         ((*a as u128 + *b as u128) % MODULUS as u128) as u64
     }
 
+    fn mul(a: &u64, b: &u64) -> u64 {
+        ((*a as u128 * *b as u128) % MODULUS as u128) as u64
+    }
+
     fn sub(a: &u64, b: &u64) -> u64 {
         (((*a as u128 + MODULUS as u128) - *b as u128) % MODULUS as u128) as u64
     }
@@ -41,20 +45,16 @@ impl<const MODULUS: u64> IsField for U64PrimeField<MODULUS> {
         MODULUS - a
     }
 
-    fn mul(a: &u64, b: &u64) -> u64 {
-        ((*a as u128 * *b as u128) % MODULUS as u128) as u64
-    }
-
-    fn div(a: &u64, b: &u64) -> Result<u64, FieldError> {
-        let b_inv = &Self::inv(b)?;
-        Ok(Self::mul(a, b_inv))
-    }
-
     fn inv(a: &u64) -> Result<u64, FieldError> {
         if *a == 0 {
             return Err(FieldError::InvZeroError);
         }
         Ok(Self::pow(a, MODULUS - 2))
+    }
+
+    fn div(a: &u64, b: &u64) -> Result<u64, FieldError> {
+        let b_inv = &Self::inv(b)?;
+        Ok(Self::mul(a, b_inv))
     }
 
     fn eq(a: &u64, b: &u64) -> bool {

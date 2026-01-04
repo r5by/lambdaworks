@@ -32,10 +32,12 @@ use crate::examples::read_only_memory_logup::{
 
 #[test_log::test]
 fn test_prove_fib() {
+    // witness, prover-only
     let mut trace = simple_fibonacci::fibonacci_trace([Felt252::from(1), Felt252::from(1)], 8);
 
+    // protocol options, prover&verifier all have access to...
     let proof_options = ProofOptions::default_test_options();
-
+    // public inputs, prover&verifier all have access to, used for identify the actual computation
     let pub_inputs = FibonacciPublicInputs {
         a0: Felt252::one(),
         a1: Felt252::one(),
@@ -48,6 +50,7 @@ fn test_prove_fib() {
         StoneProverTranscript::new(&[]),
     )
     .unwrap();
+
     assert!(Verifier::<FibonacciAIR<Stark252PrimeField>>::verify(
         &proof,
         &pub_inputs,
@@ -190,6 +193,7 @@ fn test_prove_quadratic() {
 #[test_log::test]
 fn test_prove_rap_fib() {
     let steps = 16;
+    // STARK + RAP（Randomized AIR with Public inputs）
     let mut trace = fibonacci_rap_trace([Felt252::from(1), Felt252::from(1)], steps);
 
     let proof_options = ProofOptions::default_test_options();

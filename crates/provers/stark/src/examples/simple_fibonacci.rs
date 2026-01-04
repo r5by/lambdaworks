@@ -36,10 +36,6 @@ where
         0
     }
 
-    fn end_exemptions(&self) -> usize {
-        2
-    }
-
     fn evaluate(
         &self,
         evaluation_context: &TransitionEvaluationContext<F, F>,
@@ -69,6 +65,10 @@ where
         let res = a2 - a1 - a0;
 
         transition_evaluations[self.constraint_idx()] = res;
+    }
+
+    fn end_exemptions(&self) -> usize {
+        2
     }
 }
 

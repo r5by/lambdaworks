@@ -138,5 +138,19 @@ where
     F: IsField,
 {
     let rows: Vec<Vec<FieldElement<F>>> = data.chunks(width).map(|c| c.to_vec()).collect();
+    // Check that all rows have the same length (a.k.a "valid 2-dimensional structure")
     rows.iter().all(|r| r.len() == rows[0].len())
+}
+
+#[cfg(test)]
+mod tests {
+
+    use lambdaworks_math::field::{element::FieldElement, fields::u64_prime_field::U64PrimeField};
+    type FE17 = FieldElement<U64PrimeField<17>>;
+    #[test]
+    fn test_validate_2d_structure_valid() {
+        let a = (1..=9).map(FE17::from).collect::<Vec<_>>();
+        debug_assert!(crate::debug::validate_2d_structure(&a, 3));
+
+    }
 }
