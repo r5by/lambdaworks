@@ -10,14 +10,19 @@ use lambdaworks_math::{
 pub trait IsTranscript<F: IsField> {
     /// Appends a field element to the transcript.
     fn append_field_element(&mut self, element: &FieldElement<F>);
+    
     /// Appends a bytes to the transcript.
     fn append_bytes(&mut self, new_bytes: &[u8]);
+    
     /// Returns the inner state of the transcript that fully determines its outputs.
     fn state(&self) -> [u8; 32];
+    
     /// Returns a random field element.
     fn sample_field_element(&mut self) -> FieldElement<F>;
+    
     /// Returns a random index between 0 and `upper_bound`.
     fn sample_u64(&mut self, upper_bound: u64) -> u64;
+    
     /// Returns a field element not contained in `lde_roots_of_unity_coset` or `trace_roots_of_unity`.
     fn sample_z_ood<S: IsSubFieldOf<F>>(
         &mut self,
